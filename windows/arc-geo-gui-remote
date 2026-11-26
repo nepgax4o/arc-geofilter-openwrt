@@ -1,0 +1,57 @@
+#!/bin/sh
+# ARC-GEO-GUI managed restricted SSH dispatcher v4
+set -efu
+export LC_ALL=C
+ARC=/usr/bin/arc-geo
+DB=/etc/arc-geo-regions
+fail() { printf '%s\n' "ERROR: $*" >&2; exit 1; }
+[ -f /etc/config/arcgeo ] && [ -x "$ARC" ] && [ -s "$DB" ] || fail 'ARC Geo-Filter V4 is required'
+status() {
+    data=$("$ARC" status) || fail 'Cannot read ARC status'
+    printf '%s\n' "$data" | awk 'NR==1 {if ($1!="SHORTCUT" || $2!="STATE") exit 1}' || fail 'Unexpected status format'
+    printf '%s\n' 'ARC-GUI/1' "$data"
+}
+normalize() {
+    [ "$1" = '-' ] && return 0
+    case "$1" in ''|*[!a-z0-9,-]*|,*|*,|*,,*) fail 'Invalid region selection';; esac
+    printf '%s\n' "$1" | tr ',' '\n' | sort -u
+}
+active() {
+    data=$("$ARC" status) || fail 'Cannot read ARC status'
+    printf '%s\n' "$data" | awk 'NR==1 {if ($1!="SHORTCUT" || $2!="STATE") exit 1}' || fail 'Unexpected status format'
+    printf '%s\n' "$data" | awk '$2=="BLOCKED"{print $1}' | sort -u
+}
+known() { awk -F '|' -v k="$1" '$2==k {found=1} END{exit !found}' "$DB"; }
+contains() { printf '%s\n' "$1" | grep -Fxq -- "$2"; }
+# No eval. No arbitrary shell commands. Only explicit tokens below.
+set -- ${SSH_ORIGINAL_COMMAND:-}
+case "${1:-}" in
+    status) [ "$#" = 1 ] || fail 'Invalid arguments'; status ;;
+    off) [ "$#" = 1 ] || fail 'Invalid arguments'; "$ARC" off >&2; status ;;
+    counters) [ "$#" = 1 ] || fail 'Invalid arguments'; printf '%s\n' 'ARC-GUI/1'; if command -v fw4 >/dev/null 2>&1; then nft list table inet fw4 | grep 'ARC-Block' || true; else iptables-save -c -t filter | grep 'ARC-Block' | grep -v '^\[0:0\]' || true; fi ;;
+    server) [ "$#" = 1 ] || fail 'Invalid arguments'; printf '%s\n' 'ARC-GUI/1'; pc=$(uci -q get arcgeo.main.pc) || fail 'Gaming PC not configured'; awk -v pc="$pc" '$3=="udp" && $6=="src="pc && $9=="dport=7777" {n=0; p1=""; p2=""; b1=""; b2=""; for(i=1;i<=NF;i++){if($i~/^packets=/){n++; if(n==1)p1=$i; if(n==2)p2=$i} if($i~/^bytes=/){if(n==1)b1=$i; if(n==2)b2=$i}} if(p1!="" && p2!="" && b1!="" && b2!=""){print $7; print "Outgoing:",p1,b1; print "Incoming:",p2,b2; print ""}}' /proc/net/nf_conntrack ;;
+    apply)
+        [ "$#" = 3 ] || fail 'Invalid arguments'
+        expected=$(normalize "$2") || fail 'Invalid expected selection'
+        desired=$(normalize "$3") || fail 'Invalid desired selection'
+        current=$(active) || fail 'Cannot read current state'
+        [ "$expected" = "$current" ] || fail 'Router filters changed since refresh. Refresh and try again.'
+        # Validate all changes before any mutation; preserve unknown unchanged rules.
+        for r in $current; do
+            if ! contains "$desired" "$r"; then known "$r" || fail "Unknown region: $r"; fi
+        done
+        for r in $desired; do
+            if ! contains "$current" "$r"; then known "$r" || fail "Unknown region: $r"; fi
+        done
+        # Enable new filters first; then disable removed filters.
+        for r in $desired; do
+            if ! contains "$current" "$r"; then "$ARC" "$r" on >&2 || fail "Could not enable $r; refresh to inspect partial changes"; fi
+        done
+        for r in $current; do
+            if ! contains "$desired" "$r"; then "$ARC" "$r" off >&2 || fail "Could not disable $r; refresh to inspect partial changes"; fi
+        done
+        current=$(active) || fail 'Could not verify final state'
+        [ "$current" = "$desired" ] || fail 'Final state differs from selection; refresh to inspect'
+        status ;;
+    *) fail 'Command not permitted by ARC GUI key' ;;
+esac

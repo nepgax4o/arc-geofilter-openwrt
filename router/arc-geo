@@ -1,0 +1,65 @@
+#!/bin/sh
+# ARC Geo-Filter V4.0 beta: scoped regional latency-probe rules.
+set -efu
+export LC_ALL=C
+DB=/etc/arc-geo-regions
+URL=https://www.gstatic.com/ipranges/cloud.json
+fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+valid_ip() { printf '%s\n' "$1" | awk -F. 'NF!=4{exit 1}{for(i=1;i<=4;i++) if($i !~ /^[0-9]+$/ || $i>255 || (length($i)>1 && substr($i,1,1)==0)) exit 1}'; }
+valid_zone() { case "$1" in ''|*[!a-zA-Z0-9_]*) return 1;; esac; }
+valid_mac() { printf '%s\n' "$1" | grep -Eq '^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$'; }
+sections() { uci show firewall | sed -n 's/^firewall\.\(arc_geo_[a-z0-9_]*\)=rule$/\1/p'; }
+status() {
+ printf '%-13s %-10s %-6s %s\n' SHORTCUT STATE PORT LOCATION
+ printf '%s\n' '---------------------------------------------------------------'
+ for s in $(sections); do
+  reg=$(uci -q get "firewall.$s.name" || true); reg=${reg#ARC-Block-}
+  row=$(awk -F'|' -v r="$reg" '$1==r{print $2 "|" $3;exit}' "$DB")
+  alias=${row%%|*}; loc=${row#*|}; [ -n "$alias" ] || alias=$reg; [ -n "$loc" ] || loc=$reg
+  state=ALLOWED; [ "$(uci -q get "firewall.$s.enabled" || echo 1)" != 1 ] || state=BLOCKED
+  printf '%-13s %-10s %-6s %s\n' "$alias" "$state" "$(uci -q get "firewall.$s.dest_port" || echo '?')" "$loc"
+ done
+}
+TMP= BACKUP= LOCK=
+cleanup() { [ -z "$TMP" ] || rm -f "$TMP"; [ -z "$BACKUP" ] || rm -f "$BACKUP"; [ -z "$LOCK" ] || rmdir "$LOCK" 2>/dev/null || true; }
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+fetch() { TMP=$(mktemp /tmp/arc-cloud.XXXXXX); wget -q -O "$TMP" "$URL" || fail 'Cloud database download failed'; [ -s "$TMP" ] || fail 'Empty cloud database'; }
+begin() {
+ mkdir /tmp/arc-geo.lock 2>/dev/null || fail 'Another ARC change is running (or stale /tmp/arc-geo.lock)'
+ LOCK=/tmp/arc-geo.lock
+ [ -z "$(uci changes firewall)" ] || fail 'Uncommitted firewall changes exist; commit or revert them first'
+ BACKUP=$(mktemp /tmp/arc-firewall.XXXXXX); cp /etc/config/firewall "$BACKUP"
+}
+rollback() { uci -q revert firewall || true; cp "$BACKUP" /etc/config/firewall; /etc/init.d/firewall reload >/tmp/arc-geo-rollback.log 2>&1 || echo 'Rollback reload failed; inspect /tmp/arc-geo-rollback.log' >&2; fail 'Change failed; restored previous firewall configuration'; }
+apply() { uci commit firewall || rollback; /etc/init.d/firewall reload >/tmp/arc-geo-reload.log 2>&1 || rollback; echo 'Firewall configuration applied.'; }
+setopt() { uci set "$1" || rollback; }
+case "${1:-}" in
+ status) status; exit;;
+ regions)
+  fetch; codes=$(jsonfilter -i "$TMP" -e '@.prefixes[*].scope') || fail 'Invalid cloud database'; [ -n "$codes" ] || fail 'No regions returned'
+  printf '%s\n' "$codes" | sort -u | awk -F'|' -v g="${2:-}" 'FNR==NR{a[$1]=$2;l[$1]=$3;next} FNR==1{printf "%-13s %-25s %s\n","SHORTCUT","REGION CODE","LOCATION"} $1!="global" && (g=="" || index($1,g)==1){printf "%-13s %-25s %s\n",($1 in a?a[$1]:"-"),$1,($1 in l?l[$1]:"Unknown location")}' "$DB" -; exit;;
+ off) begin; for s in $(sections); do setopt "firewall.$s.enabled=0"; done; apply; status; exit;;
+ ''|help|-h|--help) echo 'Usage: arc-geo regions [prefix] | status | off | REGION {on|off|list}'; exit;;
+esac
+[ "$#" -eq 2 ] || fail 'Use arc-geo help'
+REGION=$(awk -F'|' -v k="$1" '$2==k{print $1;exit}' "$DB"); REGION=${REGION:-$1}
+case "$REGION" in ''|global|*[!a-z0-9-]*) fail 'Invalid region';; esac
+KEY=firewall.arc_geo_$(printf '%s' "$REGION" | tr '-' '_')
+case "$2" in
+ off) begin; if [ "$(uci -q get "$KEY" || true)" = rule ]; then setopt "$KEY.enabled=0"; apply; fi; echo "$REGION: ALLOWED";;
+ on|list)
+  fetch; NETS=$(jsonfilter -i "$TMP" -e "@.prefixes[@.scope='$REGION'].ipv4Prefix") || fail 'Cannot parse regional IPv4 ranges'
+  [ -n "$NETS" ] || fail "No IPv4 ranges for $REGION"
+  printf '%s\n' "$NETS" | awk -F'[./]' 'NF!=5{exit 1}{for(i=1;i<=4;i++)if($i !~ /^[0-9]+$/ || $i>255)exit 1;if($5 !~ /^[0-9]+$/ || $5<1 || $5>32)exit 1}' || fail 'Invalid CIDR data'
+  [ "$2" != list ] || { printf '%s\n' "$NETS"; exit; }
+  PC=$(uci -q get arcgeo.main.pc || true); MAC=$(uci -q get arcgeo.main.mac || true); SRC=$(uci -q get arcgeo.main.src || true); DEST=$(uci -q get arcgeo.main.dest || true)
+  valid_ip "$PC" || fail 'Invalid or missing gaming PC IPv4 address'; valid_mac "$MAC" || fail 'Invalid or missing gaming PC MAC'; valid_zone "$SRC" && valid_zone "$DEST" && [ "$SRC" != "$DEST" ] || fail 'Invalid firewall zones'
+  for z in "$SRC" "$DEST"; do uci show firewall | grep -Eq "^firewall\.[^.]+\.name='$z'$" || fail "Unknown firewall zone $z"; done
+  begin
+  setopt "$KEY=rule"; setopt "$KEY.name=ARC-Block-$REGION"; setopt "$KEY.src=$SRC"; setopt "$KEY.dest=$DEST"; setopt "$KEY.src_ip=$PC"; setopt "$KEY.src_mac=$MAC"; setopt "$KEY.proto=udp"; setopt "$KEY.dest_port=7600"; setopt "$KEY.family=ipv4"; setopt "$KEY.target=REJECT"
+  uci -q delete "$KEY.dest_ip" || true
+  for net in $NETS; do uci add_list "$KEY.dest_ip=$net" || rollback; done
+  setopt "$KEY.enabled=1"; apply; echo "$REGION: BLOCKED";;
+ *) fail 'Use REGION on, off or list';;
+esac

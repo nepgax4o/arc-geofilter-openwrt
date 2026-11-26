@@ -4,6 +4,9 @@
 
 A device-scoped, reversible regional latency-probe filter for ARC Raiders, with an optional Windows PowerShell control panel and automatic game endpoint monitoring. No Python is required on the router or Windows client.
 
+<img width="1105" height="812" alt="Screenshot_132" src="https://github.com/user-attachments/assets/442c2c90-708e-4b68-80b6-137dd5f5e9fb" />
+
+
 > This is not an official Embark Studios, Google, GL.iNet or OpenWrt product. It filters IPv4 UDP port 7600, not gameplay UDP port 7777. It may influence matchmaking but cannot enforce game server selection. Experiments have produced both unexpected regions and higher latency. Disable filters if results worsen.
 
 ## What it does
